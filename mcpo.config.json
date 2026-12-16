@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "classymail": {
+      "command": "node_modules/.bin/tsx",
+      "args": ["mcp/server.ts"]
+    }
+  }
+}

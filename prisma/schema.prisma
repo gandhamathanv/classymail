@@ -1,0 +1,206 @@
+// ClassyMail — AI Gmail inbox classifier (single user, SQLite) (single user, SQLite)
+
+generator client {
+  provider = "prisma-client"
+  output   = "../lib/generated/prisma"
+}
+
+datasource db {
+  provider = "sqlite"
+}
+
+/// The linked Gmail account. Tokens are AES-256-GCM encrypted (lib/crypto.ts).
+model Account {
+  id                String    @id @default(cuid())
+  email             String    @unique
+  accessTokenEnc    String?
+  refreshTokenEnc   String
+  tokenExpiry       DateTime?
+  scope             String?
+  historyId         String?   // Gmail history cursor for incremental sync
+  watchExpiry       DateTime? // Gmail push (users.watch) expiry
+  lastSyncedAt      DateTime?
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+}
+
+model Email {
+  id            String    @id @default(cuid())
+  gmailId       String    @unique
+  threadId      String
+  fromAddress   String
+  fromName      String?
+  subject       String
+  snippet       String
+  bodyText      String?   // trimmed plain-text body
+  receivedAt    DateTime
+  gmailLabels   String?   // comma-separated Gmail label ids
+
+  // Classification
+  status        String    @default("pending") // pending | classified | failed | skipped
+  category      String?   // important | action_needed | meeting | update | receipt | spam | social | newsletter | promotion | other
+  company       String?
+  role          String?
+  sentiment     String?   // positive | neutral | negative
+  eventAt       DateTime? // meeting / event time
+  deadline      DateTime?
+  meetingLink   String?
+  round         Int?      // step number in a numbered multi-step thread, if stated
+  roundName     String?   // e.g. "Reminder 2", "Step 3 of 5"
+  aiSummary     String?
+  confidence    Float?
+  classifiedBy  String?   // prefilter | gemini | manual
+  classifiedAt  DateTime?
+  attempts      Int       @default(0)
+  lastError     String?
+
+  applicationId String?
+  application   Application? @relation(fields: [applicationId], references: [id], onDelete: SetNull)
+  tags          EmailTag[]
+
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  @@index([status])
+  @@index([category])
+  @@index([receivedAt])
+  @@index([eventAt])
+}
+
+/// Groups emails by (company = organization, role = topic) into a board card.
+model Application {
+  id           String   @id @default(cuid())
+  company      String
+  role         String   @default("")
+  stage        String   // new | in_progress | action | scheduled | done | dismissed
+  stageSource  String   @default("ai") // ai | manual — manual stages are only advanced by newer emails
+  stageSetAt   DateTime @default(now())
+  round        Int?     // current step number (from emails or set manually)
+  roundName    String?  // current step label, e.g. "Reminder 2"
+  notes        String?
+  source       String   @default("email") // email | manual (added by hand on the board)
+  lastUpdateAt DateTime
+  nextEventAt  DateTime?
+  emails       Email[]
+  tags         ApplicationTag[]
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  @@unique([company, role])
+}
+
+model Tag {
+  id           String           @id @default(cuid())
+  name         String           @unique
+  color        String?
+  system       Boolean          @default(false)
+  emails       EmailTag[]
+  applications ApplicationTag[]
+  createdAt DateTime   @default(now())
+}
+
+model EmailTag {
+  emailId   String
+  tagId     String
+  source    String   @default("ai") // ai | manual | webhook
+  email     Email    @relation(fields: [emailId], references: [id], onDelete: Cascade)
+  tag       Tag      @relation(fields: [tagId], references: [id], onDelete: Cascade)
+  createdAt DateTime @default(now())
+
+  @@id([emailId, tagId])
+}
+
+/// Manual tags on a board card (email tags are shown alongside, aggregated from its emails).
+model ApplicationTag {
+  applicationId String
+  tagId         String
+  application   Application @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+  tag           Tag         @relation(fields: [tagId], references: [id], onDelete: Cascade)
+  createdAt     DateTime    @default(now())
+
+  @@id([applicationId, tagId])
+}
+
+model DailySummary {
+  id        String    @id @default(cuid())
+  date      String    @unique // YYYY-MM-DD in APP_TIMEZONE
+  markdown  String
+  stats     String    // JSON: counts per category, upcoming events, etc.
+  emailedAt DateTime?
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+}
+
+/// Outgoing webhook, fired when a matching tag/category is applied.
+model Webhook {
+  id         String            @id @default(cuid())
+  name       String
+  url        String
+  secret     String            // HMAC-SHA256 signing secret
+  filter     String            @default("*") // comma-separated tag/category names, or *
+  active     Boolean           @default(true)
+  deliveries WebhookDelivery[]
+  createdAt  DateTime          @default(now())
+  updatedAt  DateTime          @updatedAt
+}
+
+model WebhookDelivery {
+  id           String   @id @default(cuid())
+  webhookId    String
+  webhook      Webhook  @relation(fields: [webhookId], references: [id], onDelete: Cascade)
+  event        String
+  payload      String
+  status       String   // success | failed
+  responseCode Int?
+  attempts     Int      @default(0)
+  error        String?
+  createdAt    DateTime @default(now())
+
+  @@index([webhookId, createdAt])
+}
+
+/// Gemini requests per day, shared by web, worker and MCP processes (free-tier daily cap).
+model GeminiUsage {
+  date      String   @id // YYYY-MM-DD in APP_TIMEZONE
+  count     Int      @default(0)
+  updatedAt DateTime @updatedAt
+}
+
+/// Cross-process lease so web, worker and MCP never run sync + classification at the same time.
+model JobLock {
+  name      String   @id
+  holder    String
+  expiresAt DateTime
+}
+
+/// One row per sync+classify run (cron, manual, push, webhook, mcp, backfill). Pruned after 30 days.
+model SyncRun {
+  id         String    @id @default(cuid())
+  trigger    String    // cron | manual | push | webhook | mcp | backfill
+  startedAt  DateTime  @default(now())
+  finishedAt DateTime?
+  status     String    // running | success | error | locked
+  fetched    Int       @default(0)
+  classified Int       @default(0)
+  skipped    Int       @default(0)
+  failed     Int       @default(0)
+  remaining  Int       @default(0)
+  error      String?
+
+  @@index([startedAt])
+}
+
+/// One row per Gemini request attempt (the fallback attempt is its own row). Pruned after 30 days.
+model GeminiCall {
+  id        String   @id @default(cuid())
+  at        DateTime @default(now())
+  model     String
+  purpose   String   // classify | digest
+  ok        Boolean
+  fallback  Boolean  @default(false)
+  latencyMs Int?
+  emails    Int?
+  error     String?
+
+  @@index([at])
+}
